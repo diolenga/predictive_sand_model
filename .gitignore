@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+.venv
+venv/
+env/
+models/*.joblib
+models/*.pkl
+data/synthetic_wells.csv
+data/synthetic_timeseries.csv
+.streamlit/
+*.log
