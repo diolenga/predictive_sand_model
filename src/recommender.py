@@ -1,8 +1,8 @@
 """
-Layer 3 — Sand Control Recommendation Engine.
+Layer 3 -- Sand Control Recommendation Engine.
 
-Maps predicted sand rate and onset probability to a risk tier, recommended
-operational actions, and sand control mechanisms.
+Maps predicted sand rate (g/s) and onset probability to a risk tier,
+recommended operational actions, and sand control mechanisms.
 """
 
 from dataclasses import dataclass, field
@@ -11,7 +11,7 @@ from typing import List
 
 @dataclass
 class Recommendation:
-    sand_rate_kg_day: float
+    sand_rate_g_s: float
     onset_probability: float
     risk_level: str
     risk_color: str          # for UI display
@@ -22,8 +22,7 @@ class Recommendation:
 
     def to_dict(self) -> dict:
         return {
-            "sand_rate_kg_day": round(self.sand_rate_kg_day, 3),
-            "sand_rate_pptb": round(self.sand_rate_kg_day * 0.622, 3),  # kg/day → pptb
+            "sand_rate_g_s": round(self.sand_rate_g_s, 4),
             "onset_probability_pct": round(self.onset_probability * 100, 1),
             "risk_level": self.risk_level,
             "actions": self.actions,
@@ -33,16 +32,16 @@ class Recommendation:
         }
 
 
-# pptb = pounds per thousand barrels; 1 kg/day ≈ 0.622 pptb at typical GOR
-_KG_TO_PPTB = 0.622
-
-
-def _kg_to_pptb(kg_day: float) -> float:
-    return kg_day * _KG_TO_PPTB
+# Risk thresholds in g/s (converted from API RP 19D pptb guidelines)
+# 0.1 pptb ≈ 0.002 g/s | 1.0 pptb ≈ 0.02 g/s | 5.0 pptb ≈ 0.1 g/s | 20 pptb ≈ 0.4 g/s
+_LOW_GS      = 0.002
+_MODERATE_GS = 0.02
+_HIGH_GS     = 0.1
+_SEVERE_GS   = 0.4
 
 
 def get_recommendation(
-    sand_rate_kg_day: float,
+    sand_rate_g_s: float,
     onset_probability: float,
     current_qg_mmscfd: float,
     msfr_mmscfd: float,
@@ -50,15 +49,14 @@ def get_recommendation(
     cumulative_prod_bscf: float = 0.0,
 ) -> Recommendation:
     """
-    Generate control recommendation from predicted sand rate and onset probability.
+    Generate control recommendation from predicted sand rate (g/s) and onset probability.
 
-    Decision matrix is based on industry practice (pptb thresholds from
-    API RP 19D and operators' sand management guidelines).
+    Decision matrix based on industry practice (API RP 19D guidelines, g/s equivalents).
     """
-    pptb = _kg_to_pptb(sand_rate_kg_day)
+    rate = sand_rate_g_s
 
     # --- Risk classification ---
-    if pptb < 0.1 and onset_probability < 0.3:
+    if rate < _LOW_GS and onset_probability < 0.3:
         risk_level = "LOW"
         risk_color = "green"
         actions = [
@@ -69,19 +67,19 @@ def get_recommendation(
         mechanisms = []
         alert = ""
 
-    elif pptb < 1.0 or onset_probability < 0.5:
+    elif rate < _MODERATE_GS or onset_probability < 0.5:
         risk_level = "MODERATE"
         risk_color = "yellow"
         actions = [
-            f"Reduce choke by 10–15% (target Qg ≤ {msfr_mmscfd:.1f} MMscfd).",
+            f"Reduce choke by 10-15% (target Qg <= {msfr_mmscfd:.1f} MMscfd).",
             "Increase sand sampling frequency to daily.",
             "Monitor erosion probes on flowline bends.",
-            "Trend bottomhole pressure — check for accelerating depletion.",
+            "Trend bottomhole pressure -- check for accelerating depletion.",
         ]
         mechanisms = ["Rate / drawdown management (choke restriction)"]
-        alert = "Moderate sand risk — choke reduction recommended."
+        alert = "Moderate sand risk -- choke reduction recommended."
 
-    elif pptb < 5.0 or onset_probability < 0.75:
+    elif rate < _HIGH_GS or onset_probability < 0.75:
         risk_level = "HIGH"
         risk_color = "orange"
         actions = [
@@ -97,23 +95,23 @@ def get_recommendation(
         ]
         if clay_content > 0.05:
             mechanisms.append("Clay stabiliser treatment (clay content elevated)")
-        alert = "HIGH sand risk — reduce rate to MSFR."
+        alert = "HIGH sand risk -- reduce rate to MSFR."
 
-    elif pptb < 20.0:
+    elif rate < _SEVERE_GS:
         risk_level = "SEVERE"
         risk_color = "red"
         actions = [
             "Shut in well or reduce to minimum stable rate.",
             "Run wireline sand bailer / coiled tubing cleanout.",
             "Evaluate gravel pack or frac-pack completion.",
-            "Submit workover AFE — sand control completion required.",
+            "Submit workover AFE -- sand control completion required.",
         ]
         mechanisms = [
-            "Gravel pack (sustained > 1 pptb for 6+ months)",
+            "Gravel pack (sustained > 0.02 g/s for 6+ months)",
             "Frac-pack (if k < 20 mD)",
             "Premium mesh wire-wrap screen (based on D50 grain size)",
         ]
-        alert = "SEVERE sand production — shut-in or workover required."
+        alert = "SEVERE sand production -- shut-in or workover required."
 
     else:
         risk_level = "CRITICAL"
@@ -130,14 +128,14 @@ def get_recommendation(
             "Mandatory gravel pack / frac-pack workover",
             "Expandable sand screen (ESS) if wellbore non-uniform",
         ]
-        alert = "CRITICAL — emergency shut-in required. Immediate workover."
+        alert = "CRITICAL -- emergency shut-in required. Immediate workover."
 
     # Long-producing wells: flag resin consolidation option
-    if cumulative_prod_bscf > 50 and pptb > 0.5:
-        mechanisms.append("Sand consolidation resin (furfuryl alcohol) — consider for mature well")
+    if cumulative_prod_bscf > 50 and rate > _LOW_GS * 5:
+        mechanisms.append("Sand consolidation resin (furfuryl alcohol) -- consider for mature well")
 
     return Recommendation(
-        sand_rate_kg_day=sand_rate_kg_day,
+        sand_rate_g_s=sand_rate_g_s,
         onset_probability=onset_probability,
         risk_level=risk_level,
         risk_color=risk_color,

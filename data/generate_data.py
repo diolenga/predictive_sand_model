@@ -9,6 +9,8 @@ Generates physics-consistent training data by:
 
 Run: python data/generate_data.py
 Outputs: data/synthetic_timeseries.csv
+
+All output pressures are in BAR; sand rate is in g/s.
 """
 
 import sys
@@ -18,12 +20,19 @@ import pandas as pd
 
 sys.path.append(str(Path(__file__).parent.parent))
 from src.geomechanics import compute_cdp, sanding_onset_physics
+from src.features import COMPLETION_FACTORS
 
 np.random.seed(42)
 rng = np.random.default_rng(42)
 
-N_WELLS = 80
-TIME_STEPS = 40          # monthly time steps per well
+N_WELLS = 200
+TIME_STEPS = 60          # monthly time steps per well
+
+BAR_TO_PSI = 14.5038     # 1 bar = 14.5038 psi (used for internal physics)
+PSI_TO_BAR = 1.0 / BAR_TO_PSI
+
+# Completion type distribution for a typical offshore gas field
+_COMPLETION_PROBS = [0.35, 0.20, 0.20, 0.18, 0.07]  # open hole → frac pack
 
 
 # ---------------------------------------------------------------------------
@@ -31,171 +40,205 @@ TIME_STEPS = 40          # monthly time steps per well
 # ---------------------------------------------------------------------------
 
 def _generate_well_static() -> pd.DataFrame:
-    depth = rng.uniform(6000, 14000, N_WELLS)   # ft
+    depth = rng.uniform(6000, 14000, N_WELLS)   # ft (internal only)
 
-    # Geomechanics
-    ucs = rng.uniform(1000, 9000, N_WELLS)       # psi
-    young_mod = rng.uniform(5e5, 5e6, N_WELLS)   # psi
+    # Geomechanics (generate in psi, convert to bar at output)
+    ucs_psi = rng.uniform(1000, 9000, N_WELLS)
+    young_mod = rng.uniform(5e5, 5e6, N_WELLS)   # psi (internal)
     poisson = rng.uniform(0.15, 0.35, N_WELLS)
     fric_angle = rng.uniform(22, 40, N_WELLS)    # degrees
-    cohesion = ucs * rng.uniform(0.06, 0.14, N_WELLS)
+    cohesion_psi = ucs_psi * rng.uniform(0.06, 0.14, N_WELLS)
     biot = rng.uniform(0.60, 0.95, N_WELLS)
 
-    # Petrophysics
+    # Petrophysics (unitless or mm — unchanged)
     porosity = rng.uniform(0.10, 0.32, N_WELLS)
     perm = 10 ** rng.uniform(0.0, 3.0, N_WELLS)  # mD (log-uniform 1–1000)
     d50 = rng.uniform(0.05, 0.50, N_WELLS)        # mm grain size
     clay = rng.uniform(0.02, 0.28, N_WELLS)
     vsh = rng.uniform(0.05, 0.40, N_WELLS)
 
-    # In-situ stresses
-    obg = rng.uniform(0.88, 1.05, N_WELLS)        # psi/ft overburden gradient
-    sigma_v = obg * depth
+    # In-situ stresses (psi, internal)
+    obg = rng.uniform(0.88, 1.05, N_WELLS)
+    sigma_v_psi = obg * depth
     k0 = rng.uniform(0.50, 0.88, N_WELLS)
-    sigma_H = k0 * sigma_v * rng.uniform(1.0, 1.25, N_WELLS)
-    sigma_h = k0 * sigma_v * rng.uniform(0.75, 1.0, N_WELLS)
+    sigma_H_psi = k0 * sigma_v_psi * rng.uniform(1.0, 1.25, N_WELLS)
+    sigma_h_psi = k0 * sigma_v_psi * rng.uniform(0.75, 1.0, N_WELLS)
 
-    # Pore pressure
+    # Pore pressure (psi, internal)
     ppg = rng.uniform(0.43, 0.54, N_WELLS)
-    pi = ppg * depth
+    pi_psi = ppg * depth
+
+    # Convert pressures to bar for CDP computation and output
+    ucs_bar = ucs_psi * PSI_TO_BAR
+    cohesion_bar = cohesion_psi * PSI_TO_BAR
+    sigma_h_bar = sigma_h_psi * PSI_TO_BAR
+    sigma_H_bar = sigma_H_psi * PSI_TO_BAR
+    pi_bar = pi_psi * PSI_TO_BAR
 
     # OGIP estimate (Bscf) — roughly correlated with perm and area
     ogip = rng.uniform(100, 800, N_WELLS)
 
-    # CDP per well
-    cdp = np.array([
-        compute_cdp(ucs[i], fric_angle[i], biot[i], poisson[i],
-                    sigma_h[i], sigma_H[i], pi[i])
+    # Completion type (static per well)
+    completion_type = rng.choice(5, size=N_WELLS, p=_COMPLETION_PROBS)
+    completion_factor = np.array([COMPLETION_FACTORS[c] for c in completion_type])
+
+    # Perforation geometry (static per well)
+    n_perfs = rng.integers(2, 7, N_WELLS).astype(float)   # 2–6 shots per foot
+    perf_diam_in = rng.uniform(0.35, 0.65, N_WELLS)        # inches
+
+    # CDP computed in bar
+    cdp_bar = np.array([
+        compute_cdp(ucs_bar[i], fric_angle[i], biot[i], poisson[i],
+                    sigma_h_bar[i], sigma_H_bar[i], pi_bar[i])
         for i in range(N_WELLS)
     ])
 
     return pd.DataFrame({
         'well_id': [f'WELL-{i+1:03d}' for i in range(N_WELLS)],
         'depth_ft': depth,
-        'ucs_psi': ucs,
-        'young_modulus_psi': young_mod,
+        # Geomechanics in bar
+        'ucs_bar': ucs_bar,
         'poisson_ratio': poisson,
         'friction_angle_deg': fric_angle,
-        'cohesion_psi': cohesion,
+        'cohesion_bar': cohesion_bar,
         'biot_coeff': biot,
+        # Petrophysics
         'porosity': porosity,
         'permeability_md': perm,
         'grain_size_d50_mm': d50,
         'clay_content': clay,
         'vsh': vsh,
-        'sigma_v_psi': sigma_v,
-        'sigma_H_psi': sigma_H,
-        'sigma_h_psi': sigma_h,
-        'pi_psi': pi,
+        # Reservoir pressures in bar
+        'pi_bar': pi_bar,
+        'cdp_bar': cdp_bar,
+        # Other
         'ogip_bscf': ogip,
-        'cdp_psi': cdp,
-        'temp_r': 560 + depth * 0.012,   # geothermal gradient
+        'temp_r': 560 + depth * 0.012,
+        'completion_type': completion_type,
+        'completion_factor': completion_factor,
+        'n_perfs': n_perfs,
+        'perf_diam_in': perf_diam_in,
+        # Keep psi versions for internal physics (not output as features)
+        '_pi_psi': pi_psi,
+        '_cdp_psi': cdp_bar * BAR_TO_PSI,
+        '_cohesion_psi': cohesion_psi,
     })
+
+
+# ---------------------------------------------------------------------------
+# Physics sand rate (internal — operates in psi for calibrated coefficients)
+# ---------------------------------------------------------------------------
+
+def _physics_sand_rate_psi(drawdown_psi, cdp_psi, qg, porosity, permeability,
+                            clay_content, biot, cohesion_psi, fric_angle):
+    """Physics-informed sand rate (kg/day) given operating conditions (psi units internally)."""
+    excess = max(0.0, drawdown_psi - cdp_psi)
+    if excess < 1e-3:
+        return rng.exponential(0.002)   # background noise only (kg/day)
+
+    phi_rad = np.radians(fric_angle)
+    vs = qg / max(porosity ** 0.5, 0.01)
+    drag = vs * (1 - porosity) ** 2 / max(porosity ** 3, 1e-4)
+    resist = max(cohesion_psi * np.cos(phi_rad) + 0.5 * drag * np.sin(phi_rad), 1.0)
+    base = 0.0015 * excess ** 1.2 * drag ** 0.7 / resist ** 0.5
+    clay_factor = 1.0 + 3.5 * clay_content
+    perm_factor = (permeability / 100.0) ** 0.25
+    rate = base * clay_factor * perm_factor
+    noise = rng.lognormal(mean=0.0, sigma=0.25)
+    return float(np.clip(rate * noise, 0.0, 500.0))   # kg/day
 
 
 # ---------------------------------------------------------------------------
 # Production time-series
 # ---------------------------------------------------------------------------
 
-def _physics_sand_rate(drawdown, cdp, qg, porosity, permeability,
-                       clay_content, biot, cohesion, fric_angle):
-    """Physics-informed sand rate (kg/day) given operating conditions."""
-    excess = max(0.0, drawdown - cdp)
-    if excess < 1e-3:
-        return rng.exponential(0.002)   # background noise only
-
-    phi_rad = np.radians(fric_angle)
-    # Superficial velocity proxy
-    vs = qg / max(porosity ** 0.5, 0.01)
-    # Ergun drag index
-    drag = vs * (1 - porosity) ** 2 / max(porosity ** 3, 1e-4)
-    # Resistance (Mohr-Coulomb)
-    resist = max(cohesion * np.cos(phi_rad) + 0.5 * drag * np.sin(phi_rad), 1.0)
-    # Base sand rate proportional to excess drawdown and drag
-    base = 0.008 * excess ** 1.2 * drag ** 0.7 / resist ** 0.5
-    # Formation multipliers
-    clay_factor = 1.0 + 3.5 * clay_content
-    perm_factor = (permeability / 100.0) ** 0.25
-    rate = base * clay_factor * perm_factor
-    # Add log-normal noise
-    noise = rng.lognormal(mean=0.0, sigma=0.25)
-    return float(np.clip(rate * noise, 0.0, 500.0))
-
-
 def _generate_timeseries(static: pd.DataFrame) -> pd.DataFrame:
     records = []
     for _, w in static.iterrows():
-        # Initial BHFP = Pi * (0.65–0.85) — varies by well deliverability
-        bhfp_init = w.pi_psi * rng.uniform(0.65, 0.85)
+        pi_psi = w['_pi_psi']
+        cdp_psi = w['_cdp_psi']
+        cohesion_psi = w['_cohesion_psi']
+
+        bhfp_init_psi = pi_psi * rng.uniform(0.65, 0.85)
         cum_prod = 0.0
-        # Monthly depletion rate in psi
-        depletion_rate = w.pi_psi / (w.ogip_bscf * rng.uniform(15, 30))
+        depletion_rate = pi_psi / (w.ogip_bscf * rng.uniform(15, 30))
 
         for t in range(TIME_STEPS):
-            # Current reservoir pressure (declining with depletion)
-            p_res = max(w.pi_psi - depletion_rate * cum_prod, w.pi_psi * 0.20)
+            p_res_psi = max(pi_psi - depletion_rate * cum_prod, pi_psi * 0.20)
 
-            # Operator choke strategy: ramp up then plateau then decline
             if t < 6:
-                choke = 32 + t * 4          # ramp up
+                choke = 32 + t * 4
             elif t < 28:
-                choke = rng.integers(48, 64) # plateau with variation
+                choke = rng.integers(48, 64)
             else:
-                choke = max(32, 64 - (t - 28) * 2)  # decline phase
+                choke = max(32, 64 - (t - 28) * 2)
             choke = int(np.clip(choke, 16, 64))
 
-            # BHFP responds to choke (simplified IPR)
             drawdown_frac = (choke / 64.0) ** 1.5
-            bhfp = max(p_res * (1.0 - 0.55 * drawdown_frac), 200.0)
-            drawdown = p_res - bhfp
+            bhfp_psi = max(p_res_psi * (1.0 - 0.45 * drawdown_frac), 200.0)
+            drawdown_psi = p_res_psi - bhfp_psi
 
-            # Gas rate (Darcy-Forchheimer)
-            qg = (w.permeability_md * drawdown * (choke / 64.0)) / (
-                141.2 * 0.018 * np.log(2200 / 0.328)
+            # Gas Darcy IPR (simplified): Qg in Mscfd, divide by 1000 → MMscfd
+            # 141.2 × Bg × mu × ln(re/rw): Bg≈0.012 Rcf/scf for gas at reservoir
+            qg = (w.permeability_md * drawdown_psi * (choke / 64.0)) / (
+                141.2 * 0.012 * 0.018 * np.log(2200 / 0.328) * 1000.0
             )
-            qg = float(np.clip(qg * rng.uniform(0.85, 1.15), 0.1, 20.0))
+            qg = float(np.clip(qg * rng.uniform(0.85, 1.15), 0.1, 60.0))
 
-            # Water cut increases with depletion
             wc = float(np.clip(0.01 + 0.40 * (cum_prod / max(w.ogip_bscf, 1)), 0.0, 0.35))
+            cum_prod += qg * 30.4 / 1000.0
 
-            cum_prod += qg * 30.4 / 1000.0  # monthly MMscf → Bscf
+            # Sand rate in kg/day (psi physics), then convert to g/s
+            onset = sanding_onset_physics(p_res_psi * PSI_TO_BAR,
+                                          bhfp_psi * PSI_TO_BAR,
+                                          w.cdp_bar)
+            sand_rate_kg_day = _physics_sand_rate_psi(
+                drawdown_psi, cdp_psi, qg, w.porosity, w.permeability_md,
+                w.clay_content, w.biot_coeff, cohesion_psi, w.friction_angle_deg,
+            ) * w.completion_factor
+            sand_rate_g_s = sand_rate_kg_day / 86.4   # kg/day → g/s
 
-            # Sand onset label and rate
-            onset = sanding_onset_physics(p_res, bhfp, w.cdp_psi)
-            sand_rate = _physics_sand_rate(
-                drawdown, w.cdp_psi, qg, w.porosity, w.permeability_md,
-                w.clay_content, w.biot_coeff, w.cohesion_psi, w.friction_angle_deg,
+            # Acoustic sensor (ppm) stays the same
+            gas_vol_m3_day = qg * 28316.85
+            acoustic_ppm = float(
+                np.clip((sand_rate_kg_day * 1000.0 / max(gas_vol_m3_day, 1.0)) * 1000.0
+                        * rng.lognormal(0.0, 0.30), 0.0, 500.0)
             )
 
             records.append({
                 'well_id': w.well_id,
                 'time_step': t,
-                # Dynamic
+                # Dynamic — pressure in bar
                 'qg_mmscfd': round(qg, 3),
-                'bhfp_psi': round(bhfp, 1),
-                'pi_psi': round(p_res, 1),
-                'drawdown_psi': round(drawdown, 1),
+                'bhfp_bar': round(bhfp_psi * PSI_TO_BAR, 3),
+                'whfp_bar': round(bhfp_psi * PSI_TO_BAR * rng.uniform(0.62, 0.78), 3),
+                'pi_bar': round(p_res_psi * PSI_TO_BAR, 3),
+                'drawdown_bar': round(drawdown_psi * PSI_TO_BAR, 3),
                 'water_cut_frac': round(wc, 4),
                 'choke_size_64ths': choke,
                 'cumulative_prod_bscf': round(cum_prod, 4),
-                # Static (from well)
-                'ucs_psi': w.ucs_psi,
+                'acoustic_sand_ppm': round(acoustic_ppm, 3),
+                # Static (bar)
+                'ucs_bar': w.ucs_bar,
                 'porosity': w.porosity,
                 'permeability_md': w.permeability_md,
                 'grain_size_d50_mm': w.grain_size_d50_mm,
                 'clay_content': w.clay_content,
                 'vsh': w.vsh,
                 'friction_angle_deg': w.friction_angle_deg,
-                'cohesion_psi': w.cohesion_psi,
+                'cohesion_bar': w.cohesion_bar,
                 'biot_coeff': w.biot_coeff,
-                'cdp_psi': w.cdp_psi,
+                'cdp_bar': w.cdp_bar,
                 'temp_r': w.temp_r,
                 'z_factor': 0.85,
-                'n_perfs': 4,
+                'n_perfs': w.n_perfs,
+                'perf_diam_in': w.perf_diam_in,
                 'ogip_bscf': w.ogip_bscf,
+                'completion_type': int(w.completion_type),
+                'completion_factor': w.completion_factor,
                 # Targets
                 'sand_onset': int(onset),
-                'sand_rate_kg_day': round(sand_rate, 4),
+                'sand_rate_g_s': round(sand_rate_g_s, 6),
             })
 
     return pd.DataFrame(records)
@@ -214,12 +257,12 @@ def generate(save: bool = True) -> pd.DataFrame:
 
     onset_pct = ts['sand_onset'].mean() * 100
     print(f"Dataset: {len(ts)} rows | Sand onset: {onset_pct:.1f}% | "
-          f"Median sand rate: {ts['sand_rate_kg_day'].median():.3f} kg/day")
+          f"Median sand rate: {ts['sand_rate_g_s'].median():.5f} g/s")
 
     if save:
         out = Path(__file__).parent / "synthetic_timeseries.csv"
         ts.to_csv(out, index=False)
-        print(f"Saved → {out}")
+        print(f"Saved -> {out}")
 
     return ts
 

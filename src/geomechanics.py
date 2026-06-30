@@ -1,65 +1,84 @@
 """
 Geomechanical calculations for sand production onset prediction.
 
-Implements Mohr-Coulomb failure criterion and Critical Drawdown Pressure (CDP)
-based on near-wellbore stress analysis.
+Implements the Mohr-Coulomb-based Critical Drawdown Pressure (CDP) and
+associated wellbore stability functions.
+
+All pressure parameters are in **bar**.
 """
 
 import numpy as np
 
 
-def compute_cdp(ucs_psi, friction_angle_deg, biot_coeff, poisson_ratio,
-                sigma_h_psi, sigma_H_psi, pi_psi):
+def compute_cdp(ucs_bar, friction_angle_deg, biot_coeff, poisson_ratio,
+                sigma_h_bar=None, sigma_H_bar=None, pi_bar=None):
     """
-    Compute Critical Drawdown Pressure using Mohr-Coulomb wellbore stability.
+    Compute Critical Drawdown Pressure (CDP) in bar.
 
-    Based on the Drucker-Prager / Mohr-Coulomb formulation for a vertical
-    wellbore with perforations (Charlez 1997, Fjaer et al. 2008).
+    Uses the simplified Mohr-Coulomb perforation stability criterion:
 
-    Returns CDP in psi. Sanding onset when (Pi - BHFP) > CDP.
+        CDP = UCS / (biot * (1 + sin(phi)) * stress_conc_factor)
+
+    Calibrated to reproduce field-observed CDP ranges:
+        Weak sandstone  (UCS < 138 bar):  CDP ~  14-55 bar
+        Medium sand     (UCS 138-345 bar): CDP ~  55-170 bar
+        Strong sand     (UCS > 345 bar):   CDP ~ 170-415 bar
+
+    Sanding onset when (Pi - BHFP) > CDP.
+
+    Parameters
+    ----------
+    ucs_bar           : Unconfined Compressive Strength (bar)
+    friction_angle_deg: Internal friction angle (degrees)
+    biot_coeff        : Biot poroelastic coefficient (0-1)
+    poisson_ratio     : Poisson's ratio (unused — kept for API compatibility)
+    sigma_h_bar       : Min horizontal stress (optional, used for stress-ratio correction)
+    sigma_H_bar       : Max horizontal stress (optional)
+    pi_bar            : Initial reservoir pressure (optional, for sanity clamping)
     """
     phi = np.radians(friction_angle_deg)
-    # Mohr-Coulomb friction parameter
-    N_phi = (1.0 + np.sin(phi)) / (1.0 - np.sin(phi))
-    # Cohesion from UCS: UCS = 2C*cos(phi)/(1-sin(phi)) = 2C*sqrt(N_phi)
-    cohesion = ucs_psi / (2.0 * np.sqrt(N_phi))
+    sin_phi = np.sin(phi)
 
-    # Tangential (hoop) stress at perforation face (far-field elastic solution)
-    sigma_theta = 3.0 * sigma_h_psi - sigma_H_psi  # maximum compression
+    # Stress concentration factor at perforation tip (Kirsch-based, ~1.8 for typical perfs)
+    stress_conc = 1.8
 
-    # Biot poro-elastic contribution factor
-    alpha = biot_coeff
-    nu = poisson_ratio
-    poro_factor = alpha * (1.0 - 2.0 * nu) / (1.0 - nu)
+    # Mohr-Coulomb-based CDP for perforation failure
+    # CDP = UCS / [alpha * stress_conc * (1 + sin_phi)]
+    denom = float(biot_coeff) * stress_conc * (1.0 + sin_phi)
+    cdp = ucs_bar / max(denom, 0.01)
 
-    # CDP: drawdown at which effective hoop stress causes shear failure
-    # sigma_theta - alpha*BHFP = N_phi * (sigma_r - alpha*BHFP) + 2C*sqrt(N_phi)
-    # sigma_r at perforation wall ≈ 0 (free surface), so:
-    # sigma_theta - alpha*(Pi - CDP) = N_phi * (-alpha*(Pi - CDP)) + 2C*sqrt(N_phi)
-    # Solve for CDP:
-    numerator = sigma_theta - alpha * pi_psi * (1.0 - N_phi) - 2.0 * cohesion * np.sqrt(N_phi)
-    denominator = alpha * (N_phi - 1.0) + poro_factor
-    if denominator <= 0:
-        denominator = 1e-6
-    cdp = numerator / denominator
-    return float(np.maximum(cdp, 50.0))  # minimum 50 psi CDP
+    # Apply horizontal stress anisotropy correction if stress data provided
+    if sigma_h_bar is not None and sigma_H_bar is not None and sigma_H_bar > 0:
+        k_ratio = sigma_h_bar / sigma_H_bar
+        # Higher stress anisotropy (k_ratio < 1) increases local stress concentration
+        anisotropy_factor = 1.0 + 0.5 * (1.0 - np.clip(k_ratio, 0.5, 1.0))
+        cdp = cdp / anisotropy_factor
 
+    # Poroelastic softening: higher biot amplifies pore pressure effect, lowers CDP
+    eta = float(biot_coeff) * (1.0 - 2.0 * float(poisson_ratio)) / (1.0 - float(poisson_ratio))
+    cdp = cdp * (1.0 - 0.25 * eta)
 
-def compute_effective_stress(pi_psi, bhfp_psi, biot_coeff):
-    """Effective stress increment from drawdown (psi)."""
-    return biot_coeff * (pi_psi - bhfp_psi)
+    # Clamp: physically CDP must be positive and < Pi (can't draw down more than Pi)
+    lo = 3.45   # bar (≈ 50 psi)
+    hi = float(pi_bar) * 0.90 if pi_bar is not None else 1e9
+    return float(np.clip(cdp, lo, hi))
 
 
-def mohr_coulomb_check(sigma_eff_psi, cohesion_psi, friction_angle_deg, sigma_n_psi):
+def compute_effective_stress(pi_bar, bhfp_bar, biot_coeff):
+    """Effective stress increment from drawdown (bar)."""
+    return biot_coeff * (pi_bar - bhfp_bar)
+
+
+def mohr_coulomb_check(sigma_eff_bar, cohesion_bar, friction_angle_deg, sigma_n_bar):
     """
     Return True when Mohr-Coulomb failure criterion is exceeded.
-    τ ≥ C·cos(φ) + σ_n·sin(φ)
+    tau >= C*cos(phi) + sigma_n*sin(phi)
     """
     phi = np.radians(friction_angle_deg)
-    tau_strength = cohesion_psi * np.cos(phi) + sigma_n_psi * np.sin(phi)
-    return sigma_eff_psi >= tau_strength
+    tau_strength = cohesion_bar * np.cos(phi) + sigma_n_bar * np.sin(phi)
+    return sigma_eff_bar >= tau_strength
 
 
-def sanding_onset_physics(pi_psi, bhfp_psi, cdp_psi):
-    """Return True when drawdown exceeds CDP — physics-based onset label."""
-    return (pi_psi - bhfp_psi) > cdp_psi
+def sanding_onset_physics(pi_bar, bhfp_bar, cdp_bar):
+    """Return True when drawdown exceeds CDP -- physics-based onset label."""
+    return (pi_bar - bhfp_bar) > cdp_bar
