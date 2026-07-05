@@ -197,6 +197,22 @@ def forecast_pressure_plot(fdf: pd.DataFrame):
     return fig
 
 
+def forecast_gasrate_plot(fdf: pd.DataFrame):
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=fdf['day'], y=fdf['qg_mmscfd'],
+        mode='lines', name='Gas Rate',
+        fill='tozeroy', fillcolor='rgba(52,152,219,0.10)',
+        line=dict(color='#3498db', width=2),
+    ))
+    fig.update_layout(
+        title="Gas Production Rate Forecast (Natural Decline)",
+        xaxis_title="Day", yaxis_title="Gas Rate (MMscfd)",
+        height=270, margin=dict(l=50, r=30, t=50, b=50),
+    )
+    return fig
+
+
 # ── Sidebar inputs ───────────────────────────────────────────────────────────
 
 def sidebar_inputs() -> dict:
@@ -393,13 +409,15 @@ def main():
                f"{forecast_df['pi_bar'].iloc[-1] - inputs['pi_bar']:+.1f} bar")
 
     # Forecast plots
-    ftab1, ftab2, ftab3 = st.tabs(["Daily Sand Rate", "Cumulative Sand", "Pressure Decline"])
+    ftab1, ftab2, ftab3, ftab4 = st.tabs(["Daily Sand Rate", "Cumulative Sand", "Pressure Decline", "Gas Rate Decline"])
     with ftab1:
         st.plotly_chart(forecast_rate_plot(forecast_df), use_container_width=True)
     with ftab2:
         st.plotly_chart(forecast_cumulative_plot(forecast_df), use_container_width=True)
     with ftab3:
         st.plotly_chart(forecast_pressure_plot(forecast_df), use_container_width=True)
+    with ftab4:
+        st.plotly_chart(forecast_gasrate_plot(forecast_df), use_container_width=True)
 
     with st.expander("Forecast data table"):
         st.dataframe(

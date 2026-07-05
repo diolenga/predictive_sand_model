@@ -205,6 +205,15 @@ class SandProductionPipeline:
         bhfp2_fixed = bhfp_fixed ** 2
         C_deliv = qg0 / max(pi2_0 - bhfp2_fixed, 0.01)  # MMscfd / bar²
 
+        # Physics-based temporal scaling anchors.
+        # The ML model has low resolution in the small-excess region, so we apply
+        # the underlying drag-force physics to track how sand rate evolves with
+        # changing drawdown and flow rate:
+        #   sand_rate ∝ excess_drawdown^1.2 × Qg^0.7
+        cdp = float(inputs.get('cdp_bar', 10.0))
+        initial_excess = max((initial_pi - bhfp_fixed) - cdp, 0.0)
+        sand_rate_day0 = None     # ML baseline at day 0 (set on first iteration)
+
         rows = []
         cum_sand_kg = 0.0
 
@@ -213,8 +222,25 @@ class SandProductionPipeline:
             df = self._to_frame(state)
             df = engineer_features(df)
             onset_prob = float(self.onset_model.predict_proba(df)[0])
-            # Cascade gate: scale rate by onset probability (same as predict())
-            sand_rate = float(self.rate_model.predict(df)[0]) * onset_prob  # g/s
+            # Cascade gate: ML rate × onset probability
+            sand_rate_ml = float(self.rate_model.predict(df)[0]) * onset_prob
+
+            if day == 0:
+                # Day 0 — use ML prediction directly as the baseline
+                sand_rate_day0 = sand_rate_ml
+                sand_rate = sand_rate_ml
+            else:
+                # Subsequent days — apply physics-based temporal scaling so
+                # the forecast reflects actual changes in drawdown and flow rate
+                # rather than a flat line multiplied by the number of days.
+                current_excess = max((state['pi_bar'] - state['bhfp_bar']) - cdp, 0.0)
+                if initial_excess > 1e-3 and sand_rate_day0 > 1e-6:
+                    excess_scale = (current_excess / initial_excess) ** 1.2
+                    qg_scale     = (state['qg_mmscfd'] / qg0) ** 0.7
+                    sand_rate = sand_rate_day0 * excess_scale * qg_scale
+                else:
+                    # No initial excess (safe condition) — just use ML directly
+                    sand_rate = sand_rate_ml
 
             if day > 0:
                 # g/s → kg/day: × 86.4 | then × time_step_days = kg this step
