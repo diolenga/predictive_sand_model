@@ -6,8 +6,11 @@ Run: python -m streamlit run app.py
 Pressures in bar | Sand rate in g/s | Flow rate in MMscfd
 """
 
+import io
 import sys
+from datetime import timedelta
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -211,6 +214,275 @@ def forecast_gasrate_plot(fdf: pd.DataFrame):
         height=270, margin=dict(l=50, r=30, t=50, b=50),
     )
     return fig
+
+
+def drawdown_vs_sandrate_plot(fdf: pd.DataFrame):
+    fig = go.Figure()
+    for risk, color in RISK_COLORS.items():
+        sub = fdf[fdf['risk_level'] == risk]
+        if len(sub):
+            fig.add_trace(go.Scatter(
+                x=sub['drawdown_bar'], y=sub['sand_rate_g_s'],
+                mode='markers', name=risk,
+                marker=dict(color=color, size=9, opacity=0.85,
+                            line=dict(color='white', width=1)),
+                text=[f"Day {d}" for d in sub['day']],
+                hovertemplate="Drawdown: %{x:.2f} bar<br>Sand Rate: %{y:.5f} g/s<br>%{text}<extra></extra>",
+            ))
+    fig.update_layout(
+        title="Drawdown Pressure vs. Sand Rate",
+        xaxis_title="Drawdown (bar)", yaxis_title="Sand Rate (g/s)",
+        height=360, margin=dict(l=50, r=30, t=50, b=50),
+        legend=dict(x=0.01, y=0.99),
+    )
+    return fig
+
+
+def sandrate_vs_gasrate_plot(fdf: pd.DataFrame):
+    fig = go.Figure()
+    for risk, color in RISK_COLORS.items():
+        sub = fdf[fdf['risk_level'] == risk]
+        if len(sub):
+            fig.add_trace(go.Scatter(
+                x=sub['qg_mmscfd'], y=sub['sand_rate_g_s'],
+                mode='markers', name=risk,
+                marker=dict(color=color, size=9, opacity=0.85,
+                            line=dict(color='white', width=1)),
+                text=[f"Day {d}" for d in sub['day']],
+                hovertemplate="Qg: %{x:.2f} MMscfd<br>Sand Rate: %{y:.5f} g/s<br>%{text}<extra></extra>",
+            ))
+    fig.update_layout(
+        title="Sand Rate vs. Gas Rate (Forecast Period)",
+        xaxis_title="Gas Rate (MMscfd)", yaxis_title="Sand Rate (g/s)",
+        height=360, margin=dict(l=50, r=30, t=50, b=50),
+        legend=dict(x=0.01, y=0.99),
+    )
+    return fig
+
+
+def generate_excel_report(forecast_df: pd.DataFrame, curve: pd.DataFrame,
+                           inputs: dict, result: dict,
+                           day_start: int, day_end: int,
+                           start_date: pd.Timestamp) -> io.BytesIO:
+    """Build a multi-sheet Excel report with charts and recommendations."""
+    try:
+        import xlsxwriter
+    except ImportError:
+        raise ImportError("xlsxwriter is required — run: pip install xlsxwriter")
+
+    # Filter forecast to selected day range
+    fdf = forecast_df[
+        (forecast_df['day'] >= day_start) & (forecast_df['day'] <= day_end)
+    ].copy().reset_index(drop=True)
+    fdf['date'] = [start_date + timedelta(days=int(d)) for d in fdf['day']]
+
+    buf = io.BytesIO()
+    wb = xlsxwriter.Workbook(buf)
+
+    # ── Formats ──────────────────────────────────────────────────────────────
+    title_fmt   = wb.add_format({'bold': True, 'font_size': 14, 'font_color': '#1a5276'})
+    section_fmt = wb.add_format({'bold': True, 'font_size': 11, 'font_color': '#2c3e50',
+                                 'bottom': 1, 'bottom_color': '#2c3e50'})
+    key_fmt     = wb.add_format({'bold': True, 'font_color': '#34495e'})
+    val_fmt     = wb.add_format({'border': 1, 'border_color': '#bdc3c7'})
+    header_fmt  = wb.add_format({'bold': True, 'bg_color': '#2c3e50', 'font_color': 'white',
+                                 'border': 1, 'align': 'center'})
+    num_fmt     = wb.add_format({'num_format': '0.00000', 'border': 1, 'border_color': '#ecf0f1'})
+    int_fmt     = wb.add_format({'num_format': '0', 'border': 1, 'border_color': '#ecf0f1'})
+    date_fmt    = wb.add_format({'num_format': 'yyyy-mm-dd', 'border': 1, 'border_color': '#ecf0f1'})
+    risk_fmts   = {
+        'LOW':      wb.add_format({'bold': True, 'bg_color': '#d5f5e3', 'font_color': '#1e8449', 'border': 1}),
+        'MODERATE': wb.add_format({'bold': True, 'bg_color': '#fef9e7', 'font_color': '#b7950b', 'border': 1}),
+        'HIGH':     wb.add_format({'bold': True, 'bg_color': '#fde8d8', 'font_color': '#ca6f1e', 'border': 1}),
+        'SEVERE':   wb.add_format({'bold': True, 'bg_color': '#fadbd8', 'font_color': '#a93226', 'border': 1}),
+        'CRITICAL': wb.add_format({'bold': True, 'bg_color': '#f4ecf7', 'font_color': '#7d3c98', 'border': 1}),
+    }
+
+    # ── Sheet 1: Summary ─────────────────────────────────────────────────────
+    ws1 = wb.add_worksheet('Summary')
+    ws1.set_column('A:A', 32)
+    ws1.set_column('B:B', 28)
+
+    r = 0
+    ws1.write(r, 0, 'MB#4 Sand Production Forecast Report', title_fmt)
+    r += 1
+    ws1.write(r, 0, f'Generated: {pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")}')
+    r += 1
+    ws1.write(r, 0,
+              f'Report Period: Day {day_start} – Day {day_end}  '
+              f'({(start_date + timedelta(days=day_start)).strftime("%Y-%m-%d")} → '
+              f'{(start_date + timedelta(days=day_end)).strftime("%Y-%m-%d")})')
+    r += 2
+
+    def _section(label):
+        nonlocal r
+        ws1.write(r, 0, label, section_fmt)
+        ws1.write(r, 1, '', section_fmt)
+        r += 1
+
+    def _row(k, v, vfmt=None):
+        nonlocal r
+        ws1.write(r, 0, k, key_fmt)
+        ws1.write(r, 1, v, vfmt or val_fmt)
+        r += 1
+
+    # Current prediction
+    risk = result['risk_level']
+    _section('CURRENT PREDICTION')
+    _row('Sand Onset Probability', f"{result['onset_probability']*100:.1f}%")
+    _row('Predicted Sand Rate', f"{result['predicted_sand_rate_g_s']:.5f} g/s")
+    _row('Max Sand-Free Rate (MSFR)', f"{result['msfr_mmscfd']:.2f} MMscfd")
+    _row('Risk Level', risk, risk_fmts.get(risk, val_fmt))
+    _row('Current Drawdown', f"{inputs['pi_bar'] - inputs['bhfp_bar']:.1f} bar")
+    r += 1
+
+    # Recommendations
+    rec = result['recommendation']
+    _section('RECOMMENDATIONS & SAND CONTROL')
+    for action in rec['actions']:
+        ws1.write(r, 0, f'• {action}')
+        r += 1
+    if rec['mechanisms']:
+        ws1.write(r, 0, 'Sand Control Mechanisms:', key_fmt)
+        r += 1
+        for m in rec['mechanisms']:
+            ws1.write(r, 0, f'  ↳ {m}')
+            r += 1
+    _row('Allowable Rate', f"{rec['allowable_qg_mmscfd']:.2f} MMscfd")
+    r += 1
+
+    # Forecast summary
+    total_sand = fdf['cumulative_sand_kg'].iloc[-1] if len(fdf) else 0.0
+    peak_rate  = fdf['sand_rate_g_s'].max() if len(fdf) else 0.0
+    rc         = fdf['risk_level'].value_counts()
+    days_high  = int(rc.get('HIGH', 0) + rc.get('SEVERE', 0) + rc.get('CRITICAL', 0))
+    _section('FORECAST SUMMARY')
+    _row('Total Sand Production', f"{total_sand:.3f} kg  ({total_sand * 2.205:.3f} lb)")
+    _row('Peak Sand Rate', f"{peak_rate:.5f} g/s")
+    _row('Days at HIGH+ Risk', f"{days_high} / {len(fdf)}")
+    _row('Final Reservoir Pressure',
+         f"{fdf['pi_bar'].iloc[-1]:.1f} bar" if len(fdf) else 'N/A')
+    _row('Final Gas Rate',
+         f"{fdf['qg_mmscfd'].iloc[-1]:.2f} MMscfd" if len(fdf) else 'N/A')
+    r += 1
+
+    # Well parameters
+    _section('WELL PARAMETERS')
+    params = [
+        ('Gas Flow Rate (Qg)',        f"{inputs['qg_mmscfd']:.1f} MMscfd"),
+        ('Reservoir Pressure (Pi)',   f"{inputs['pi_bar']:.1f} bar"),
+        ('BHFP',                      f"{inputs['bhfp_bar']:.1f} bar"),
+        ('Drawdown',                  f"{inputs['pi_bar'] - inputs['bhfp_bar']:.1f} bar"),
+        ('Critical Drawdown (CDP)',   f"{inputs['cdp_bar']:.1f} bar"),
+        ('Water Cut',                 f"{inputs['water_cut_frac']*100:.1f}%"),
+        ('Cumulative Production',     f"{inputs['cumulative_prod_bscf']:.1f} Bscf"),
+        ('OGIP',                      f"{inputs['ogip_bscf']:.0f} Bscf"),
+        ('Permeability',              f"{inputs['permeability_md']:.0f} mD"),
+        ('UCS',                       f"{inputs['ucs_bar']:.0f} bar"),
+        ('Choke Size',                f"{inputs['choke_size_64ths']}/64 in"),
+    ]
+    for k, v in params:
+        _row(k, v)
+
+    # ── Sheet 2: Forecast Data ────────────────────────────────────────────────
+    ws2 = wb.add_worksheet('Forecast Data')
+    f_cols    = ['date', 'day', 'qg_mmscfd', 'pi_bar', 'bhfp_bar', 'drawdown_bar',
+                 'onset_probability', 'sand_rate_g_s', 'cumulative_sand_kg', 'risk_level']
+    f_headers = ['Date', 'Day', 'Qg (MMscfd)', 'Pi (bar)', 'BHFP (bar)', 'Drawdown (bar)',
+                 'Onset Prob', 'Sand Rate (g/s)', 'Cumul. Sand (kg)', 'Risk']
+    f_widths  = [12, 6, 13, 10, 11, 15, 12, 16, 17, 11]
+
+    for ci, (h, w) in enumerate(zip(f_headers, f_widths)):
+        ws2.set_column(ci, ci, w)
+        ws2.write(0, ci, h, header_fmt)
+
+    for ri, row in fdf.iterrows():
+        ws2.write(ri + 1, 0, row['date'].strftime('%Y-%m-%d'), date_fmt)
+        ws2.write(ri + 1, 1, int(row['day']), int_fmt)
+        ws2.write(ri + 1, 2, round(float(row['qg_mmscfd']), 3), num_fmt)
+        ws2.write(ri + 1, 3, round(float(row['pi_bar']), 2), num_fmt)
+        ws2.write(ri + 1, 4, round(float(row['bhfp_bar']), 2), num_fmt)
+        ws2.write(ri + 1, 5, round(float(row['drawdown_bar']), 2), num_fmt)
+        ws2.write(ri + 1, 6, round(float(row['onset_probability']), 4), num_fmt)
+        ws2.write(ri + 1, 7, round(float(row['sand_rate_g_s']), 5), num_fmt)
+        ws2.write(ri + 1, 8, round(float(row['cumulative_sand_kg']), 3), num_fmt)
+        ws2.write(ri + 1, 9, row['risk_level'], risk_fmts.get(row['risk_level'], val_fmt))
+
+    n_fdf = len(fdf)
+
+    # ── Sheet 3: Envelope Data ────────────────────────────────────────────────
+    ws3 = wb.add_worksheet('Envelope Data')
+    e_headers = ['Qg (MMscfd)', 'Sand Rate (g/s)', 'Onset Prob']
+    e_widths  = [14, 16, 13]
+    for ci, (h, w) in enumerate(zip(e_headers, e_widths)):
+        ws3.set_column(ci, ci, w)
+        ws3.write(0, ci, h, header_fmt)
+    for ri, row in curve.iterrows():
+        ws3.write(ri + 1, 0, round(float(row['qg_mmscfd']), 3), num_fmt)
+        ws3.write(ri + 1, 1, round(float(row['sand_rate_g_s']), 5), num_fmt)
+        ws3.write(ri + 1, 2, round(float(row['onset_prob']), 4), num_fmt)
+    n_env = len(curve)
+
+    # ── Sheet 4: Charts ───────────────────────────────────────────────────────
+    ws4 = wb.add_worksheet('Charts')
+    ws4.set_column('A:A', 2)   # margin
+
+    def _line_chart(sheet, cat_col, val_col, n_rows, title, x_label, y_label, color):
+        ch = wb.add_chart({'type': 'line'})
+        ch.add_series({
+            'name': title,
+            'categories': [sheet, 1, cat_col, n_rows, cat_col],
+            'values':     [sheet, 1, val_col, n_rows, val_col],
+            'line': {'color': color, 'width': 2},
+            'marker': {'type': 'none'},
+        })
+        ch.set_title({'name': title})
+        ch.set_x_axis({'name': x_label})
+        ch.set_y_axis({'name': y_label})
+        ch.set_legend({'none': True})
+        ch.set_size({'width': 480, 'height': 300})
+        return ch
+
+    def _scatter_chart(sheet, cat_col, val_col, n_rows, title, x_label, y_label, color):
+        ch = wb.add_chart({'type': 'scatter'})
+        ch.add_series({
+            'name': title,
+            'categories': [sheet, 1, cat_col, n_rows, cat_col],
+            'values':     [sheet, 1, val_col, n_rows, val_col],
+            'marker': {'type': 'circle', 'size': 5,
+                       'fill': {'color': color}, 'border': {'color': color}},
+            'line': {'none': True},
+        })
+        ch.set_title({'name': title})
+        ch.set_x_axis({'name': x_label})
+        ch.set_y_axis({'name': y_label})
+        ch.set_legend({'none': True})
+        ch.set_size({'width': 480, 'height': 300})
+        return ch
+
+    # i. Cumulative Sand vs Day  (col 1=day, col 8=cumul_sand)
+    ch1 = _line_chart('Forecast Data', 1, 8, n_fdf,
+                      'Cumulative Sand vs Day', 'Day', 'Cumulative Sand (kg)', '#e74c3c')
+    ws4.insert_chart('B2', ch1)
+
+    # ii. Sand Rate vs Gas Rate  (col 2=qg, col 7=sand_rate)
+    ch2 = _scatter_chart('Forecast Data', 2, 7, n_fdf,
+                         'Sand Rate vs Gas Rate', 'Gas Rate (MMscfd)', 'Sand Rate (g/s)', '#e67e22')
+    ws4.insert_chart('K2', ch2)
+
+    # iii. Onset Probability vs Qg  (col 0=qg, col 2=onset_prob, from envelope)
+    ch3 = _line_chart('Envelope Data', 0, 2, n_env,
+                      'Onset Probability vs Qg', 'Gas Rate (MMscfd)', 'Onset Probability', '#8e44ad')
+    ws4.insert_chart('B18', ch3)
+
+    # iv. Drawdown vs Sand Rate  (col 5=drawdown, col 7=sand_rate)
+    ch4 = _scatter_chart('Forecast Data', 5, 7, n_fdf,
+                         'Drawdown vs Sand Rate', 'Drawdown (bar)', 'Sand Rate (g/s)', '#3498db')
+    ws4.insert_chart('K18', ch4)
+
+    wb.close()
+    buf.seek(0)
+    return buf
 
 
 # ── Sidebar inputs ───────────────────────────────────────────────────────────
@@ -437,7 +709,12 @@ def main():
 
     # ── Operating envelope plots ──────────────────────────────────────────────
     st.markdown("#### Operating Envelope")
-    etab1, etab2 = st.tabs(["Sand Rate vs. Qg", "Onset Probability vs. Qg"])
+    etab1, etab2, etab3, etab4 = st.tabs([
+        "Sand Rate vs. Qg",
+        "Onset Probability vs. Qg",
+        "Drawdown vs. Sand Rate",
+        "Sand Rate vs. Gas Rate",
+    ])
     with etab1:
         st.plotly_chart(
             envelope_plot(curve, result['msfr_mmscfd'], inputs['qg_mmscfd']),
@@ -448,6 +725,18 @@ def main():
             onset_prob_plot(curve, result['msfr_mmscfd']),
             use_container_width=True,
         )
+    with etab3:
+        st.plotly_chart(
+            drawdown_vs_sandrate_plot(forecast_df),
+            use_container_width=True,
+        )
+        st.caption("Each point is one forecast day — colour = risk level at that day.")
+    with etab4:
+        st.plotly_chart(
+            sandrate_vs_gasrate_plot(forecast_df),
+            use_container_width=True,
+        )
+        st.caption("Shows how sand rate responds to declining gas rate over the forecast period.")
 
     # ── SHAP feature importance ───────────────────────────────────────────────
     shap_l1 = Path("models/layer1_shap.png")
@@ -464,6 +753,58 @@ def main():
             with c2:
                 st.image(str(shap_l2), caption="Layer 2 — Sand Rate Regressor",
                          use_container_width=True)
+
+    # ── Report Generation ─────────────────────────────────────────────────────
+    st.divider()
+    st.markdown("#### Generate Report")
+    st.markdown(
+        "Export an Excel report with 4 charts, recommendations, and the full "
+        "forecast table. Choose which days to include and the report start date."
+    )
+
+    rcol1, rcol2 = st.columns([1, 1])
+    with rcol1:
+        report_start_date = st.date_input(
+            "Report Start Date (Day 0 = this date)",
+            value=pd.Timestamp.today().date(),
+        )
+    with rcol2:
+        day_range = st.slider(
+            "Include Days",
+            min_value=0, max_value=int(horizon_days),
+            value=(0, int(horizon_days)),
+            help="Only rows within this day range will appear in the report",
+        )
+
+    if st.button("Generate Excel Report", type="primary"):
+        with st.spinner("Building report..."):
+            try:
+                report_buf = generate_excel_report(
+                    forecast_df=forecast_df,
+                    curve=curve,
+                    inputs=inputs,
+                    result=result,
+                    day_start=day_range[0],
+                    day_end=day_range[1],
+                    start_date=pd.Timestamp(report_start_date),
+                )
+                fname = (f"MB4_sand_forecast_"
+                         f"{pd.Timestamp(report_start_date).strftime('%Y%m%d')}"
+                         f"_day{day_range[0]}-{day_range[1]}.xlsx")
+                st.download_button(
+                    label="Download Excel Report",
+                    data=report_buf,
+                    file_name=fname,
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+                st.success(
+                    f"Report ready — {day_range[1] - day_range[0] + 1} days included "
+                    f"({pd.Timestamp(report_start_date).strftime('%Y-%m-%d')} → "
+                    f"{(pd.Timestamp(report_start_date) + pd.Timedelta(days=day_range[1])).strftime('%Y-%m-%d')}). "
+                    "Click the button above to download."
+                )
+            except ImportError as e:
+                st.error(f"{e}\n\nRun:  pip install xlsxwriter")
 
     # ── Raw JSON ──────────────────────────────────────────────────────────────
     with st.expander("Raw prediction output (JSON)"):
