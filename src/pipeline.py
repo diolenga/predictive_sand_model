@@ -71,6 +71,8 @@ class SandProductionPipeline:
             msfr_mmscfd=msfr,
             clay_content=inputs.get('clay_content', 0.0),
             cumulative_prod_bscf=inputs.get('cumulative_prod_bscf', 0.0),
+            d50_mm=inputs.get('grain_size_d50_mm', 0.25),
+            permeability_md=inputs.get('permeability_md', 100.0),
         )
 
         return {

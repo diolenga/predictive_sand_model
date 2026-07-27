@@ -366,6 +366,56 @@ def generate_excel_report(forecast_df: pd.DataFrame, curve: pd.DataFrame,
          f"{fdf['qg_mmscfd'].iloc[-1]:.2f} MMscfd" if len(fdf) else 'N/A')
     r += 1
 
+    # Mechanical specifications
+    specs = result.get('recommendation', {}).get('control_specs', {})
+    if specs:
+        _section('MECHANICAL SAND CONTROL SPECIFICATIONS')
+        ws1.write(r, 0, f'Formation D50: {inputs.get("grain_size_d50_mm", 0.25)} mm  |  '
+                        f'Permeability: {inputs.get("permeability_md", 100):.0f} mD', key_fmt)
+        r += 1
+        SPEC_LABELS = {
+            'wire_wrap_screen':  'Wire-Wrap Screen',
+            'mesh_screen':       'Premium Mesh Screen',
+            'sand_sleeve':       'Sand Sleeve',
+            'gravel_pack':       'Gravel Pack',
+            'frac_pack':         'Frac-Pack',
+            'expandable_screen': 'Expandable Screen (ESS)',
+        }
+        FIELD_LABELS = {
+            'slot_width_mm': 'Slot Width (mm)', 'slot_width_microns': 'Slot Width (µm)',
+            'aperture_mm': 'Aperture (mm)', 'aperture_microns': 'Aperture (µm)',
+            'od_mm': 'Outer Diameter (mm)', 'od_in': 'Outer Diameter (in)',
+            'id_mm': 'Inner Diameter (mm)', 'wall_thickness_mm': 'Wall Thickness (mm)',
+            'joint_length_m': 'Joint Length (m)', 'sleeve_length_m': 'Sleeve Length (m)',
+            'port_count_per_joint': 'Ports / Joint', 'port_diameter_mm': 'Port Dia (mm)',
+            'total_port_area_mm2': 'Total Port Area (mm²)',
+            'inner_screen_slot_mm': 'Inner Screen Slot (mm)',
+            'inner_screen_slot_microns': 'Inner Screen Slot (µm)',
+            'gravel_grade': 'Gravel Grade', 'gravel_d50_mm': 'Gravel D50 (mm)',
+            'gravel_d_range_mm': 'Gravel Size Range (mm)',
+            'screen_slot_mm': 'Screen Slot (mm)', 'screen_slot_microns': 'Screen Slot (µm)',
+            'screen_od_mm': 'Screen OD (mm)', 'proppant_grade': 'Proppant Grade',
+            'pre_expansion_od_mm': 'Pre-Expansion OD (mm)',
+            'post_expansion_od_mm': 'Post-Expansion OD (mm)',
+            'note': 'Note',
+        }
+        SKIP_FIELDS = {'type', 'wire_material', 'base_pipe', 'material', 'layer_description',
+                       'actuation', 'carrier_fluid', 'recommended_for', 'filter_layers',
+                       'saucier_factor', 'slot_microns'}
+        for spec_key, sp in specs.items():
+            ws1.write(r, 0, f'  ▸ {SPEC_LABELS.get(spec_key, spec_key)}', key_fmt)
+            ws1.write(r, 1, sp.get('type', ''))
+            r += 1
+            for fk, fv in sp.items():
+                if fk in SKIP_FIELDS or fk == 'type':
+                    continue
+                flabel = FIELD_LABELS.get(fk, fk.replace('_', ' ').title())
+                ws1.write(r, 0, f'      {flabel}')
+                ws1.write(r, 1, str(fv), val_fmt)
+                r += 1
+            r += 1
+        r += 1
+
     # Well parameters
     _section('WELL PARAMETERS')
     params = [
@@ -643,6 +693,89 @@ def main():
             for m in rec['mechanisms']:
                 st.markdown(f"↳ *{m}*")
         st.markdown(f"**Allowable Rate:** `{rec['allowable_qg_mmscfd']:.2f} MMscfd`")
+
+    # ── Mechanical Sand Control Specifications ────────────────────────────────
+    specs = rec.get('control_specs', {})
+    if specs:
+        st.divider()
+        st.markdown("#### Mechanical Sand Control — Equipment Specifications")
+        st.caption(
+            f"Sized for D50 = {inputs['grain_size_d50_mm']} mm | "
+            f"k = {inputs['permeability_md']:.0f} mD | "
+            "Confirm OD against actual completion string before procurement."
+        )
+
+        SPEC_ORDER = [
+            ("wire_wrap_screen",  "Wire-Wrap Screen (Johnson V-wire)",    "#3498db"),
+            ("mesh_screen",       "Premium Mesh Screen (Sintered SS)",    "#8e44ad"),
+            ("sand_sleeve",       "Sand Sleeve (Mechanical Open/Close)",  "#27ae60"),
+            ("gravel_pack",       "Gravel Pack",                          "#e67e22"),
+            ("frac_pack",         "Frac-Pack",                            "#e74c3c"),
+            ("expandable_screen", "Expandable Sand Screen (ESS)",         "#2c3e50"),
+        ]
+
+        _FIELD_LABELS = {
+            "slot_width_mm":             "Slot Width (mm)",
+            "slot_width_microns":        "Slot Width (µm)",
+            "aperture_mm":               "Aperture (mm)",
+            "aperture_microns":          "Aperture (µm)",
+            "od_mm":                     "Outer Diameter (mm)",
+            "od_in":                     "Outer Diameter (in)",
+            "id_mm":                     "Inner Diameter (mm)",
+            "wall_thickness_mm":         "Wall Thickness (mm)",
+            "joint_length_m":            "Joint Length (m)",
+            "wire_material":             "Wire / Material",
+            "base_pipe":                 "Base Pipe",
+            "filter_layers":             "Filter Layers",
+            "layer_description":         "Layer Stack",
+            "material":                  "Material",
+            "inner_screen_slot_mm":      "Inner Screen Slot (mm)",
+            "inner_screen_slot_microns": "Inner Screen Slot (µm)",
+            "inner_screen_od_mm":        "Inner Screen OD (mm)",
+            "sleeve_length_m":           "Sleeve Length (m)",
+            "port_count_per_joint":      "Ports per Joint",
+            "port_diameter_mm":          "Port Diameter (mm)",
+            "total_port_area_mm2":       "Total Port Area (mm²)",
+            "actuation":                 "Actuation",
+            "gravel_grade":              "Gravel Grade",
+            "gravel_d50_mm":             "Gravel D50 (mm)",
+            "gravel_d_range_mm":         "Gravel Size Range (mm)",
+            "saucier_factor":            "Saucier Factor",
+            "screen_slot_mm":            "Screen Slot (mm)",
+            "screen_slot_microns":       "Screen Slot (µm)",
+            "screen_od_mm":              "Screen OD (mm)",
+            "carrier_fluid":             "Carrier Fluid",
+            "proppant_grade":            "Proppant Grade",
+            "proppant_d50_mm":           "Proppant D50 (mm)",
+            "recommended_for":           "Recommended For",
+            "pre_expansion_od_mm":       "Pre-Expansion OD (mm)",
+            "post_expansion_od_mm":      "Post-Expansion OD (mm)",
+            "slot_microns":              "Aperture (µm)",
+            "note":                      "Note",
+        }
+        _SKIP = {"type"}   # shown as header, not as a row
+
+        visible = [(k, lbl, col) for k, lbl, col in SPEC_ORDER if k in specs]
+        tabs = st.tabs([lbl for _, lbl, _ in visible])
+
+        for tab, (key, lbl, color_hex) in zip(tabs, visible):
+            with tab:
+                sp = specs[key]
+                st.markdown(
+                    f"<div style='border-left:4px solid {color_hex};"
+                    f"padding:4px 12px;border-radius:3px;margin-bottom:8px;"
+                    f"background:{color_hex}11'>"
+                    f"<b>{sp.get('type', lbl)}</b></div>",
+                    unsafe_allow_html=True,
+                )
+                rows = []
+                for field_key, val in sp.items():
+                    if field_key in _SKIP or field_key == "type":
+                        continue
+                    label = _FIELD_LABELS.get(field_key, field_key.replace("_", " ").title())
+                    rows.append({"Parameter": label, "Value": str(val)})
+                if rows:
+                    st.table(pd.DataFrame(rows).set_index("Parameter"))
 
     st.divider()
 
