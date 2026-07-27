@@ -121,6 +121,10 @@ def main():
                         help='Onset probability threshold (default 0.5)')
     parser.add_argument('--plot', action='store_true',
                         help='Show matplotlib scatter / time-series plots')
+    parser.add_argument('--add-to-training', action='store_true',
+                        help='After validation, merge this data into the master training '
+                             'dataset and retrain the model so it learns from it. '
+                             'Use this once you are satisfied the data is clean and correct.')
     args = parser.parse_args()
 
     if not SandProductionPipeline.models_exist():
@@ -197,6 +201,25 @@ def main():
     print("  R²  > 0.80  → rate prediction reliable for quantitative estimates")
     print("  R²  < 0.60  → rate prediction is directional only, not quantitative")
     print("  To improve: run  python train.py --data <more_data.csv>")
+
+    # ── Optionally fold validated data into master training set ──────────────
+    if args.add_to_training:
+        print(f"\n── Adding to Master Training Dataset ─────────────────────────")
+        try:
+            import subprocess
+            source_label = Path(args.data).name
+            # Use the FULL file (not just test split) so no data is wasted
+            result_proc = subprocess.run(
+                [sys.executable, "train.py", "--data", args.data, "--no-shap"],
+                capture_output=False
+            )
+            if result_proc.returncode == 0:
+                print(f"  Data from '{source_label}' added to master and model retrained.")
+                print("  Restart the Streamlit app to load the updated model.")
+            else:
+                print("  Training step failed — check output above.")
+        except Exception as e:
+            print(f"  Could not retrain: {e}")
 
     # ── Optional plots ────────────────────────────────────────────────────────
     if args.plot:
