@@ -107,6 +107,10 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     )
     df['perm_velocity'] = df['permeability_md'] * df['vs_ft_s']
     df['choke_fraction'] = df['choke_size_64ths'] / 64.0
+    # Effective throughput: choke restricts how much sand actually passes to surface.
+    # This gives the model an explicit choke×rate signal independent of drawdown.
+    df['choke_qg']        = df['qg_mmscfd'] * df['choke_fraction']
+    df['choke_drawdown']  = df['drawdown_bar'] * df['choke_fraction']
     df['clay_weakness'] = df['clay_content'] * (1.0 + df['vsh'])
     df['flow_regime'] = (
         df['qg_mmscfd'] * df['permeability_md'] / df['drawdown_bar'].clip(lower=0.01)
@@ -130,17 +134,25 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-FEATURE_COLS = [
+# Features used by Layer 1 (onset classifier) — no acoustic sensor.
+# acoustic_sand_ppm is excluded: when missing (= 0, the app default) it would
+# dominate and output "no sanding" even at dangerous drawdown levels.
+ONSET_FEATURE_COLS = [
     # Core dynamic
     'qg_mmscfd', 'bhfp_bar', 'drawdown_bar', 'drawdown_ratio',
     'excess_drawdown_bar', 'cdp_margin', 'water_cut_frac',
     'cumulative_prod_bscf', 'depletion_index', 'choke_fraction',
+    # Choke interaction
+    'choke_qg', 'choke_drawdown',
     # Formation / static
     'ucs_bar', 'porosity', 'permeability_md', 'clay_content',
     'vsh', 'friction_angle_deg', 'cohesion_bar', 'biot_coeff',
     'grain_size_d50_mm',
     # Physics-derived
     'vs_ft_s', 'drag_force_idx', 'perm_velocity', 'clay_weakness', 'flow_regime',
-    # Completion & sensor
-    'completion_factor', 'acoustic_sand_ppm', 'whfp_bar', 'water_bwpd_proxy',
+    # Completion
+    'completion_factor', 'whfp_bar', 'water_bwpd_proxy',
 ]
+
+# Features used by Layer 2 (rate regressor) — includes acoustic sensor when available.
+FEATURE_COLS = ONSET_FEATURE_COLS + ['acoustic_sand_ppm']

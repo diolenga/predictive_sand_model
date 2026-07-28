@@ -188,22 +188,48 @@ def _generate_timeseries(static: pd.DataFrame) -> pd.DataFrame:
             wc = float(np.clip(0.01 + 0.40 * (cum_prod / max(w.ogip_bscf, 1)), 0.0, 0.35))
             cum_prod += qg * 30.4 / 1000.0
 
-            # Sand rate in kg/day (psi physics), then convert to g/s
-            onset = sanding_onset_physics(p_res_psi * PSI_TO_BAR,
-                                          bhfp_psi * PSI_TO_BAR,
-                                          w.cdp_bar)
+            # ── Onset: probabilistic sigmoid near CDP boundary ────────────────
+            # A hard step-function label (drawdown > CDP → 1 else 0) forces the
+            # classifier to always output 100% when excess is positive, no matter
+            # how small.  Using a sigmoid gives it a proper gradient to learn from.
+            drawdown_bar  = drawdown_psi * PSI_TO_BAR
+            excess_bar    = drawdown_bar - w.cdp_bar
+            # Transition width = 20% of CDP (±1 CDP unit spans 0→100%).
+            # Physically represents uncertainty in CDP estimation (±10-20%).
+            trans_width   = max(w.cdp_bar * 0.20, 1.5)
+            prob_onset    = float(1.0 / (1.0 + np.exp(-excess_bar / trans_width)))
+            onset         = int(rng.random() < prob_onset)
+
+            # ── Sand rate: physics + choke surface-restriction factor ──────────
+            # Smaller choke → less sand passes through to surface (physical restriction).
+            # Exponent 0.35 is empirically calibrated: a 50% choke (32/64) gives
+            # factor=0.78, meaning ~22% reduction in surface-measured sand rate.
+            choke_surface = (choke / 64.0) ** 0.35
+
             sand_rate_kg_day = _physics_sand_rate_psi(
                 drawdown_psi, cdp_psi, qg, w.porosity, w.permeability_md,
                 w.clay_content, w.biot_coeff, cohesion_psi, w.friction_angle_deg,
-            ) * w.completion_factor
+            ) * w.completion_factor * choke_surface
+
+            # When onset=0 (probabilistically assigned even if excess>0), the
+            # measured sand rate is dominated by background noise — scale accordingly.
+            if onset == 0:
+                sand_rate_kg_day = min(sand_rate_kg_day * prob_onset,
+                                       rng.exponential(0.05))
+
             sand_rate_g_s = sand_rate_kg_day / 86.4   # kg/day → g/s
 
-            # Acoustic sensor (ppm) stays the same
+            # Acoustic sensor: only ~55% of time-steps have a sensor deployed.
+            # When sensor is absent, reading is 0 regardless of true sand rate.
+            # This prevents the model from treating acoustic=0 as proof of no sanding.
             gas_vol_m3_day = qg * 28316.85
-            acoustic_ppm = float(
-                np.clip((sand_rate_kg_day * 1000.0 / max(gas_vol_m3_day, 1.0)) * 1000.0
-                        * rng.lognormal(0.0, 0.30), 0.0, 500.0)
-            )
+            if rng.random() < 0.55:
+                acoustic_ppm = float(
+                    np.clip((sand_rate_kg_day * 1000.0 / max(gas_vol_m3_day, 1.0)) * 1000.0
+                            * rng.lognormal(0.0, 0.30), 0.0, 500.0)
+                )
+            else:
+                acoustic_ppm = 0.0   # sensor not deployed
 
             records.append({
                 'well_id': w.well_id,

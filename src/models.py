@@ -20,7 +20,7 @@ from sklearn.ensemble import (
     HistGradientBoostingRegressor,
 )
 
-from .features import FEATURE_COLS
+from .features import FEATURE_COLS, ONSET_FEATURE_COLS
 
 MODELS_DIR = Path(__file__).parent.parent / "models"
 MODELS_DIR.mkdir(exist_ok=True)
@@ -72,7 +72,7 @@ class SandOnsetClassifier:
     def __init__(self):
         self.model = _make_classifier()
         self.scaler = RobustScaler()
-        self.feature_cols = FEATURE_COLS
+        self.feature_cols = ONSET_FEATURE_COLS   # no acoustic sensor — avoids app-default bias
         self.threshold = 0.5
         backend = "XGBoost" if _HAS_XGB else "HistGradientBoosting (sklearn)"
         print(f"[Layer 1] Backend: {backend}")

@@ -58,9 +58,16 @@ class SandProductionPipeline:
         df = engineer_features(df)
 
         onset_prob = float(self.onset_model.predict_proba(df)[0])
-        # Cascade gate: Layer 2 was trained on sand-active cases only, so
-        # multiply by onset_prob to correctly approach zero in safe conditions.
-        sand_rate = float(self.rate_model.predict(df)[0]) * onset_prob
+        # Cascade gate: Layer 2 trained on sand-active cases → multiply by onset_prob.
+        sand_rate_raw = float(self.rate_model.predict(df)[0]) * onset_prob
+
+        # Choke physics correction: in training, choke ≈ 48 × sqrt(Qg / 25) so the
+        # model conflates choke and Qg. Apply relative correction vs that expected
+        # training choke to make the app's choke slider physically responsive.
+        choke_ref = float(np.clip(48.0 * np.sqrt(float(inputs['qg_mmscfd']) / 25.0), 8.0, 64.0))
+        choke_user = float(inputs.get('choke_size_64ths', 48))
+        choke_factor = (choke_user / max(choke_ref, 8.0)) ** 0.35
+        sand_rate = sand_rate_raw * choke_factor
 
         msfr = self._compute_msfr(inputs)
 
@@ -89,48 +96,32 @@ class SandProductionPipeline:
     # MSFR computation (Maximum Sand-Free Rate)
     # ------------------------------------------------------------------
 
-    def _compute_msfr(self, base_inputs: dict,
-                      onset_threshold: float = 0.25,
-                      rate_threshold_gs: float = 0.001,
-                      qg_low: float = 0.1, qg_high: float = 60.0,
-                      n_iter: int = 20) -> float:
+    def _compute_msfr(self, base_inputs: dict) -> float:
         """
-        Binary search for the maximum Qg where onset_prob < threshold
-        AND sand_rate < rate_threshold_gs (g/s). Returns MSFR in MMscfd.
+        Physics-based Maximum Sand-Free Rate (MSFR) in MMscfd.
 
-        Uses gas-well deliverability (quadratic): Pi² - Pwf² = C × Qg,
-        calibrated to the current operating point.
+        MSFR is the well rate at which drawdown = CDP (Critical Drawdown Pressure).
+        Above MSFR the wellbore drawdown exceeds the formation's perforation stability
+        limit and sand production onset is expected.
+
+        Derivation (quadratic deliverability):
+            Pi² - Pwf² = C × Qg    where C = (Pi² - BHFP₀²) / Qg₀
+            At MSFR: Pwf = Pi − CDP  → MSFR = (Pi² − (Pi−CDP)²) / C
         """
         pi = float(base_inputs['pi_bar'])
         bhfp0 = float(base_inputs['bhfp_bar'])
         qg0 = max(float(base_inputs['qg_mmscfd']), 0.1)
+        cdp = float(base_inputs.get('cdp_bar', 10.0))
+
         pi2 = pi ** 2
-        # Deliverability coefficient bar²/MMscfd
+        # Deliverability coefficient (bar²/MMscfd), calibrated at current operating point
         C = max((pi2 - bhfp0 ** 2) / qg0, 0.01)
 
-        def _bhfp_at(qg):
-            return float(np.sqrt(max(pi2 - C * qg, 49.0)))  # 7² = 49 (min BHFP = 7 bar)
+        # BHFP at MSFR — floored at 7 bar (abandonment pressure)
+        bhfp_msfr = max(pi - cdp, 7.0)
+        msfr = (pi2 - bhfp_msfr ** 2) / C
 
-        def exceeds_threshold(qg):
-            inp = {**base_inputs, 'qg_mmscfd': qg}
-            inp['bhfp_bar'] = _bhfp_at(qg)
-            df = engineer_features(self._to_frame(inp))
-            prob = float(self.onset_model.predict_proba(df)[0])
-            # Cascade gate: effective rate = raw_rate × onset_prob
-            rate = float(self.rate_model.predict(df)[0]) * prob
-            return prob >= onset_threshold or rate >= rate_threshold_gs
-
-        if exceeds_threshold(qg_low):
-            return qg_low
-
-        lo, hi = qg_low, qg_high
-        for _ in range(n_iter):
-            mid = (lo + hi) / 2.0
-            if exceeds_threshold(mid):
-                hi = mid
-            else:
-                lo = mid
-        return lo
+        return float(np.clip(msfr, 0.1, 200.0))
 
     # ------------------------------------------------------------------
     # Rate sweep (sand rate vs Qg curve)
@@ -158,11 +149,14 @@ class SandProductionPipeline:
         # Deliverability coefficient (bar²/MMscfd) — calibrated at current point
         C = max((pi2 - bhfp0 ** 2) / qg0, 0.01)
 
+        choke0 = float(base_inputs.get('choke_size_64ths', 48))
         rows = []
         for qg in qg_range:
             inp = {**base_inputs, 'qg_mmscfd': qg}
             # Quadratic deliverability: Pwf = sqrt(Pi² - C·Qg), floor at 7 bar
             inp['bhfp_bar'] = float(np.sqrt(max(pi2 - C * qg, 49.0)))
+            # Scale choke with Qg to stay in training distribution
+            inp['choke_size_64ths'] = int(np.clip(choke0 * np.sqrt(qg / qg0), 8, 64))
             df = engineer_features(self._to_frame(inp))
             prob = float(self.onset_model.predict_proba(df)[0])
             rate = float(self.rate_model.predict(df)[0]) * prob  # cascade gate

@@ -141,7 +141,7 @@ def print_data_summary(df: pd.DataFrame):
         print("\n  Data sources:")
         for src, cnt in df['_source'].value_counts().items():
             pct = cnt / len(df) * 100
-            bar = '█' * int(pct / 2)
+            bar = '#' * int(pct / 2)
             print(f"    {src:<40} {cnt:>5} rows  {pct:5.1f}%  {bar}")
     print(f"{'='*60}")
 
