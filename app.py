@@ -263,7 +263,8 @@ def sandrate_vs_gasrate_plot(fdf: pd.DataFrame):
 def generate_excel_report(forecast_df: pd.DataFrame, curve: pd.DataFrame,
                            inputs: dict, result: dict,
                            day_start: int, day_end: int,
-                           start_date: pd.Timestamp) -> io.BytesIO:
+                           start_date: pd.Timestamp,
+                           pipeline=None) -> io.BytesIO:
     """Build a multi-sheet Excel report with charts and recommendations."""
     try:
         import xlsxwriter
@@ -426,7 +427,7 @@ def generate_excel_report(forecast_df: pd.DataFrame, curve: pd.DataFrame,
         ('Critical Drawdown (CDP)',   f"{inputs['cdp_bar']:.1f} bar"),
         ('Water Cut',                 f"{inputs['water_cut_frac']*100:.1f}%"),
         ('Cumulative Production',     f"{inputs['cumulative_prod_bscf']:.1f} Bscf"),
-        ('OGIP',                      f"{inputs['ogip_bscf']:.0f} Bscf"),
+        ('OGIP',                      f"{inputs.get('ogip_bscf', 500):.0f} Bscf"),
         ('Permeability',              f"{inputs['permeability_md']:.0f} mD"),
         ('UCS',                       f"{inputs['ucs_bar']:.0f} bar"),
         ('Choke Size',                f"{inputs['choke_size_64ths']}/64 in"),
@@ -529,6 +530,141 @@ def generate_excel_report(forecast_df: pd.DataFrame, curve: pd.DataFrame,
     ch4 = _scatter_chart('Forecast Data', 5, 7, n_fdf,
                          'Drawdown vs Sand Rate', 'Drawdown (bar)', 'Sand Rate (g/s)', '#3498db')
     ws4.insert_chart('K18', ch4)
+
+    # ── Sheet 5: Model Validation Comparison ─────────────────────────────────
+    # Loads real training data, runs the model on it, and compares actual vs
+    # predicted — gives a direct visual measure of model accuracy.
+    if pipeline is not None:
+        master_path = Path(__file__).parent / 'data' / 'MASTER_TRAINING_DATA.csv'
+        val_df = None
+        if master_path.exists():
+            raw = pd.read_csv(master_path)
+            # Prefer real data rows; fall back to all rows if none tagged
+            if '_source' in raw.columns:
+                real = raw[~raw['_source'].str.startswith('synthetic', na=False)]
+                val_df = real if len(real) >= 5 else raw
+            else:
+                val_df = raw
+            # Cap at 200 rows to keep report generation fast
+            val_df = val_df.sample(min(200, len(val_df)), random_state=42).reset_index(drop=True)
+
+        if val_df is not None and len(val_df):
+            from src.features import engineer_features
+
+            required = ['qg_mmscfd', 'bhfp_bar', 'pi_bar', 'cdp_bar',
+                        'sand_onset', 'sand_rate_g_s']
+            val_df = val_df.dropna(subset=[c for c in required if c in val_df.columns])
+            val_clean = val_df.drop(columns=['_source'], errors='ignore')
+
+            try:
+                feat = engineer_features(val_clean)
+                pred_onset_prob = pipeline.onset_model.predict_proba(feat)
+                pred_rate_raw   = pipeline.rate_model.predict(feat)
+                pred_rate_gated = pred_rate_raw * pred_onset_prob
+
+                # Apply same choke physics correction as pipeline.predict()
+                choke_ref = np.clip(
+                    48.0 * np.sqrt(val_clean['qg_mmscfd'].values / 25.0), 8.0, 64.0)
+                choke_user = val_clean.get('choke_size_64ths',
+                                           pd.Series(48, index=val_clean.index)).values
+                choke_factor = (choke_user / np.maximum(choke_ref, 8.0)) ** 0.35
+                pred_rate_final = pred_rate_gated * choke_factor
+
+                actual_rate   = val_df['sand_rate_g_s'].values
+                actual_onset  = val_df['sand_onset'].values
+                error         = pred_rate_final - actual_rate
+
+                ws5 = wb.add_worksheet('Validation')
+                ws5.set_column('A:A', 8)
+                ws5.set_column('B:C', 20)
+                ws5.set_column('D:E', 18)
+                ws5.set_column('F:F', 18)
+
+                v_headers = ['Row', 'Actual Rate (g/s)', 'Predicted Rate (g/s)',
+                             'Actual Onset', 'Predicted Onset Prob', 'Error (g/s)']
+                for ci, h in enumerate(v_headers):
+                    ws5.write(0, ci, h, header_fmt)
+
+                for ri in range(len(val_df)):
+                    ws5.write(ri + 1, 0, ri + 1, int_fmt)
+                    ws5.write(ri + 1, 1, round(float(actual_rate[ri]),   6), num_fmt)
+                    ws5.write(ri + 1, 2, round(float(pred_rate_final[ri]), 6), num_fmt)
+                    ws5.write(ri + 1, 3, int(actual_onset[ri]),              int_fmt)
+                    ws5.write(ri + 1, 4, round(float(pred_onset_prob[ri]), 4), num_fmt)
+                    ws5.write(ri + 1, 5, round(float(error[ri]), 6),         num_fmt)
+
+                n_val = len(val_df)
+
+                # ── Sheet 6: Validation Charts ────────────────────────────────
+                ws6 = wb.add_worksheet('Validation Charts')
+                ws6.set_column('A:A', 2)
+
+                # v. Actual vs Predicted Rate — two-series line chart (row index)
+                ch5 = wb.add_chart({'type': 'line'})
+                ch5.add_series({
+                    'name':       'Actual Sand Rate',
+                    'categories': ['Validation', 1, 0, n_val, 0],
+                    'values':     ['Validation', 1, 1, n_val, 1],
+                    'line': {'color': '#2ecc71', 'width': 1.5},
+                    'marker': {'type': 'none'},
+                })
+                ch5.add_series({
+                    'name':       'Predicted Sand Rate',
+                    'categories': ['Validation', 1, 0, n_val, 0],
+                    'values':     ['Validation', 1, 2, n_val, 2],
+                    'line': {'color': '#e74c3c', 'width': 1.5, 'dash_type': 'dash'},
+                    'marker': {'type': 'none'},
+                })
+                ch5.set_title({'name': 'Model Validation: Actual vs Predicted Sand Rate'})
+                ch5.set_x_axis({'name': 'Sample Index'})
+                ch5.set_y_axis({'name': 'Sand Rate (g/s)'})
+                ch5.set_legend({'position': 'bottom'})
+                ch5.set_size({'width': 600, 'height': 320})
+                ws6.insert_chart('B2', ch5)
+
+                # vi. Actual vs Predicted — scatter (perfect model = y=x diagonal)
+                ch6 = wb.add_chart({'type': 'scatter'})
+                ch6.add_series({
+                    'name':       'Predicted vs Actual',
+                    'categories': ['Validation', 1, 1, n_val, 1],
+                    'values':     ['Validation', 1, 2, n_val, 2],
+                    'marker': {'type': 'circle', 'size': 5,
+                               'fill': {'color': '#3498db'},
+                               'border': {'color': '#2980b9'}},
+                    'line': {'none': True},
+                })
+                ch6.set_title({'name': 'Actual vs Predicted Rate  (perfect model = diagonal)'})
+                ch6.set_x_axis({'name': 'Actual Sand Rate (g/s)'})
+                ch6.set_y_axis({'name': 'Predicted Sand Rate (g/s)'})
+                ch6.set_legend({'none': True})
+                ch6.set_size({'width': 400, 'height': 320})
+                ws6.insert_chart('M2', ch6)
+
+                # vii. Onset Probability comparison
+                ch7 = wb.add_chart({'type': 'line'})
+                ch7.add_series({
+                    'name':       'Actual Onset (0/1)',
+                    'categories': ['Validation', 1, 0, n_val, 0],
+                    'values':     ['Validation', 1, 3, n_val, 3],
+                    'line': {'color': '#2ecc71', 'width': 1},
+                    'marker': {'type': 'none'},
+                })
+                ch7.add_series({
+                    'name':       'Predicted Onset Prob',
+                    'categories': ['Validation', 1, 0, n_val, 0],
+                    'values':     ['Validation', 1, 4, n_val, 4],
+                    'line': {'color': '#8e44ad', 'width': 1.5, 'dash_type': 'dash'},
+                    'marker': {'type': 'none'},
+                })
+                ch7.set_title({'name': 'Onset: Actual (0/1) vs Predicted Probability'})
+                ch7.set_x_axis({'name': 'Sample Index'})
+                ch7.set_y_axis({'name': 'Value', 'min': 0, 'max': 1})
+                ch7.set_legend({'position': 'bottom'})
+                ch7.set_size({'width': 600, 'height': 320})
+                ws6.insert_chart('B20', ch7)
+
+            except Exception:
+                pass  # validation sheet is optional — never break the report
 
     wb.close()
     buf.seek(0)
@@ -920,6 +1056,7 @@ def main():
                     day_start=day_range[0],
                     day_end=day_range[1],
                     start_date=pd.Timestamp(report_start_date),
+                    pipeline=pipeline,
                 )
                 fname = (f"MB4_sand_forecast_"
                          f"{pd.Timestamp(report_start_date).strftime('%Y%m%d')}"
